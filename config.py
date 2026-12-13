@@ -147,8 +147,24 @@ NEWSONAIR_BROADCAST_LIMIT = _env_int("NEWSONAIR_BROADCAST_LIMIT", 8)
 NEWSONAIR_BULLETIN_PAGES = _env_int("NEWSONAIR_BULLETIN_PAGES", 6)       # archive pages scanned per run
 NEWSONAIR_MAX_ATTEMPTS = _env_int("NEWSONAIR_MAX_ATTEMPTS", 3)           # retries for a failed document
 NEWSONAIR_MIN_ARTICLE_WORDS = _env_int("NEWSONAIR_MIN_ARTICLE_WORDS", 60)  # below: flagged content_limited
-# Dashboard "run ingestion" button: disabled unless a token is set, and only accepted from this machine.
+# Dashboard ingestion / stream controls: ingestion is disabled unless a token is set, and every control
+# then requires it (X-Admin-Token). Without a token, stream controls work only for direct local clients.
 INGEST_ADMIN_TOKEN = _env("INGEST_ADMIN_TOKEN", "").strip()
+
+# Public deployment limits (per client address; 0 disables a limit).
+CHAT_RATE_PER_MINUTE = _env_int("VANI_CHAT_RATE_PER_MINUTE", 10)
+CHAT_RATE_PER_DAY = _env_int("VANI_CHAT_RATE_PER_DAY", 200)
+CHAT_GLOBAL_PER_DAY = _env_int("VANI_CHAT_GLOBAL_PER_DAY", 0)       # all clients together (protects API quota)
+CHAT_MAX_CHARS = _env_int("VANI_CHAT_MAX_CHARS", 1000)
+CHAT_SESSION_TTL_SECONDS = _env_int("VANI_CHAT_SESSION_TTL_SECONDS", 3600)
+CHAT_MAX_SESSIONS = _env_int("VANI_CHAT_MAX_SESSIONS", 2000)
+# Set to 1 behind a reverse proxy (Hugging Face Spaces, nginx) so limits use the visitor's address
+# from X-Forwarded-For instead of the proxy's.
+TRUST_PROXY = _env("VANI_TRUST_PROXY", "0").strip().lower() in ("1", "true", "yes")
+# When a bulletin's MP3 is not stored locally, play it from the publisher's original URL instead.
+AUDIO_REMOTE_FALLBACK = _env("VANI_AUDIO_REMOTE_FALLBACK", "1").strip().lower() in ("1", "true", "yes")
+# Hide controls that cannot work on a public deployment (live stream start, ingestion forms).
+PUBLIC_MODE = _env("VANI_PUBLIC_MODE", "0").strip().lower() in ("1", "true", "yes")
 INGEST_MAX_ARTICLES = _env_int("INGEST_MAX_ARTICLES", 100)
 INGEST_MAX_BROADCASTS = _env_int("INGEST_MAX_BROADCASTS", 10)
 # Date-range jobs started from the dashboard: longest range, and most bulletins / articles one job may process.

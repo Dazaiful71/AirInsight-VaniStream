@@ -151,6 +151,52 @@ The 133 tests run offline in about a minute: models are replaced by deterministi
 | `Address already in use` | Another server is on port 8000. Use `--port 8001`, or stop the other process. |
 | `/dedup` returns `{"error": "no report"}` | The deduplication report is written by `ingest_pipeline.py`. Run step 3A. |
 | Answers are direct quotes, not generated text | No `GEMINI_API_KEY`, or every model is out of quota. `GET /ai/status` says which. |
+| `429 Too many questions` | The per-visitor chat limit (`VANI_CHAT_RATE_PER_MINUTE`, `VANI_CHAT_RATE_PER_DAY`). Raise or set to 0 for local use. |
+
+## Deployment (free: Hugging Face Spaces)
+
+The web server runs as a Docker container. The free Hugging Face Spaces CPU tier (2 vCPU, 16 GB RAM) is enough: the server uses about 600 MB of RAM. Ingestion (Whisper transcription) is **not** run on the Space; ingest locally, then redeploy the updated index.
+
+**What gets deployed** (`deploy/deploy_space.py`): the server code, `static/`, `Dockerfile`, `requirements-server.txt`, and your local `news_store.db` + `faiss_index.bin` (about 50 MB; not in git). Audio is not uploaded: when a bulletin's MP3 is not stored on the server, `/audio` redirects to the publisher's original file on newsonair.gov.in (the stored timestamps are positions in that same file).
+
+**One-time setup**
+
+1. Create a free account at [huggingface.co](https://huggingface.co) and a **write** access token (Settings → Access Tokens).
+2. `pip install huggingface_hub`, then `hf auth login` and paste the token.
+
+**Deploy (and redeploy after every local ingestion)**
+
+```bash
+python deploy/deploy_space.py --space <your-username>/vanistream --dry-run   # list what would be uploaded
+python deploy/deploy_space.py --space <your-username>/vanistream
+```
+
+The script creates the Space if needed, sets the public-deployment variables below, stores `GEMINI_API_KEY` (from your environment or `.env`) as a **Space secret** (never as a file), and uploads. The Space then builds the image (about 5-10 minutes the first time) and serves the app at `https://<your-username>-vanistream.hf.space`.
+
+**Production settings** (set as Space variables by the script; all are environment variables, see `config.py`):
+
+| Variable | Space value | Purpose |
+|---|---|---|
+| `VANI_PUBLIC_MODE` | `1` | Hides the live-ingestion bar (no stream on a public server). |
+| `VANI_TRUST_PROXY` | `1` | Rate-limits by the visitor's address from `X-Forwarded-For` rather than the proxy's. |
+| `VANI_DATE_ANCHOR` | `corpus` | "Yesterday" means the day before the newest indexed date, since the deployed index is a snapshot. |
+| `VANI_CHAT_RATE_PER_MINUTE` / `_PER_DAY` | `10` / `200` | Per-visitor chat limits (HTTP 429 beyond them). |
+| `VANI_CHAT_GLOBAL_PER_DAY` | `1000` | Total questions per day across all visitors, to protect the Gemini quota. |
+| `VANI_CHAT_MAX_CHARS` | `1000` (default) | Longest accepted question. |
+| `GEMINI_MODEL` | `gemini-flash-lite-latest` | The lighter model; `gemini-flash-latest` was timing out in testing. |
+
+**Security model.** Ingestion and stream controls require `INGEST_ADMIN_TOKEN` (sent as `X-Admin-Token`), checked with a constant-time comparison. Without a token they are available only to a client on the same machine connecting directly; requests that arrive through a reverse proxy (they carry `X-Forwarded-For`) never count as local. The Space sets no admin token, so all controls are off there.
+
+**Other hosts.** The same image runs anywhere Docker does:
+
+```bash
+docker build -t vanistream .
+docker run -p 7860:7860 -e GEMINI_API_KEY=... vanistream      # then open http://localhost:7860
+```
+
+Run exactly **one** worker (the default `CMD`): the FAISS index lives in process memory and writes are serialised by an in-process lock.
+
+**Limits of the free tier.** A Space sleeps after 48 hours without visitors and takes about a minute to wake. Its disk is reset on every restart, so anything the app writes at runtime (the query log, AI health checks) does not persist; the deployed index itself is rebuilt from the uploaded files each time.
 
 ## Running
 

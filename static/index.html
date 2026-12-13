@@ -476,7 +476,7 @@ mark { background: var(--mark); color: inherit; }
     </div>
     <div class="composer">
       <div class="inner">
-        <textarea id="input" rows="1" placeholder="Ask about a story, a date or a time of day" aria-label="Question" onkeydown="onKey(event)"></textarea>
+        <textarea id="input" rows="1" maxlength="1000" placeholder="Ask about a story, a date or a time of day" aria-label="Question" onkeydown="onKey(event)"></textarea>
         <button class="btn" id="sendBtn" onclick="ask()">Ask</button>
       </div>
       <div class="scope">
@@ -553,13 +553,15 @@ async function ask(text) {
       const body = { message: msg }; if (sessionId) body.session_id = sessionId; if (genre) body.genre = genre;
       const r = await fetch('/chat', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
       const data = await r.json();
-      if (!r.ok) throw new Error(data.error || ('Server returned ' + r.status));
+      if (!r.ok) { const e = new Error(data.error || ('Server returned ' + r.status)); e.fromServer = true; throw e; }
       sessionId = data.session_id;
       loader.innerHTML = renderAnswer(data);
       updateScope(data.filters);
     }
   } catch (err) {
-    loader.innerHTML = '<div class="error">The question could not be answered: ' + esc(err.message) + '. Check that the server is running and try again.</div>';
+    loader.innerHTML = err.fromServer
+      ? '<div class="error">' + esc(err.message) + '</div>'
+      : '<div class="error">The question could not be answered: ' + esc(err.message) + '. Check that the server is running and try again.</div>';
   }
   clearInterval(ticker);
   $('sendBtn').disabled = false; $('input').focus();
@@ -1005,6 +1007,8 @@ async function pollHealth() {
     const st = h.stream || {};
     liveCfg = st;
     liveRunning = st.running;
+    // Public deployments cannot run live ingestion (no stream, no admin from the browser): hide the bar.
+    $('onair').hidden = !!h.public_mode && !st.running;
     $('liveTokWrap').hidden = !(h.stream_control || {}).requires_token;
     if (!$('liveCfg').hidden && !$('liveSrc').dataset.touched) liveSrcText();
     if (liveBusy) return;

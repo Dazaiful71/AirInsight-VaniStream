@@ -571,8 +571,7 @@ ACTIVE = "IFNULL(active, 1) = 1"
 
 def _row_to_dict(row: sqlite3.Row) -> dict:
     d = dict(row)
-    _, has_audio = resolve_audio_path(d.get("source_file") or "")
-    d["has_audio"] = bool(has_audio)
+    d["has_audio"] = audio_available(d.get("source_file") or "")
     if not d.get("source_name"):
         d["source_name"] = _default_source_name(d.get("source_file") or "")
     return d
@@ -794,7 +793,7 @@ def list_sources(limit: int = 200, db_path: Optional[str] = None) -> list[dict]:
     out = []
     for r in rows:
         d = dict(r)
-        d["has_audio"] = resolve_audio_path(d["source_file"] or "")[1]
+        d["has_audio"] = audio_available(d["source_file"] or "")
         d["source_name"] = d["source_name"] or _default_source_name(d["source_file"] or "")
         out.append(d)
     return out
@@ -1078,7 +1077,7 @@ def list_broadcast_days(types: Optional[list[str]] = None, genre: Optional[str] 
         b = dict(r)
         b["broadcast_type_name"] = taxonomy.broadcast_type_name(b["broadcast_type"])
         b["genres"] = [{"id": g, "name": taxonomy.genre_name(g)} for g in taxonomy.decode_tags(b["genres"])]
-        b["has_audio"] = resolve_audio_path(b["source_file"])[1]
+        b["has_audio"] = audio_available(b["source_file"])
         by_date[b["date"]].append(b)
     nxt = offset + len(dates)
     return {"days": [{"date": d, "count": len(v), "broadcasts": v} for d, v in by_date.items()],
@@ -1108,7 +1107,7 @@ def list_broadcasts_flat(types: Optional[list[str]] = None, genre: Optional[str]
         b = dict(r)
         b["broadcast_type_name"] = taxonomy.broadcast_type_name(b["broadcast_type"])
         b["genres"] = [{"id": g, "name": taxonomy.genre_name(g)} for g in taxonomy.decode_tags(b["genres"])]
-        b["has_audio"] = resolve_audio_path(b["source_file"])[1]
+        b["has_audio"] = audio_available(b["source_file"])
         out.append(b)
     nxt = offset + len(out)
     return {"broadcasts": out, "total": total, "next_offset": nxt if nxt < total else None}
@@ -1684,6 +1683,39 @@ def resolve_audio_path(
         audio_rel = derived
     full_path = os.path.normpath(os.path.join(out_dir, audio_rel)).replace("\\", "/")
     return (full_path, os.path.isfile(full_path))
+
+
+_remote_audio_cache: dict = {"t": 0.0, "db": None, "map": {}}
+
+
+def remote_audio_url(source_file: str, db_path: Optional[str] = None) -> str:
+    """The publisher's original MP3 URL for a bulletin transcript (from the broadcasts table), used when
+    the audio file is not stored locally, e.g. on a deployment without the audio archive. Empty when
+    disabled (VANI_AUDIO_REMOTE_FALLBACK=0) or unknown (live recordings have no source URL)."""
+    if not config.AUDIO_REMOTE_FALLBACK or not source_file:
+        return ""
+    path = db_path or SQLITE_DB_PATH
+    now = time.time()
+    cache = _remote_audio_cache
+    if cache["db"] != path or now - cache["t"] > 60:
+        mapping = {}
+        try:
+            con = sqlite3.connect(path)
+            try:
+                rows = con.execute("SELECT source_file, audio_url FROM broadcasts "
+                                   "WHERE audio_url LIKE 'https://%' OR audio_url LIKE 'http://%'").fetchall()
+            finally:
+                con.close()
+            mapping = {(sf or "").replace("\\", "/"): url for sf, url in rows}
+        except sqlite3.Error:
+            pass
+        cache.update(t=now, db=path, map=mapping)
+    return cache["map"].get(source_file.strip().replace("\\", "/"), "")
+
+
+def audio_available(source_file: str) -> bool:
+    """True when a segment's audio can be played: stored locally or available from the publisher."""
+    return resolve_audio_path(source_file)[1] or bool(remote_audio_url(source_file))
 
 
 # ---------------------------------------------------------------------------

@@ -37,6 +37,7 @@ Run:
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
@@ -49,7 +50,7 @@ import config  # sets up logging first
 from tracing import trace
 
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -57,6 +58,7 @@ import analytics
 import news_articles
 import newsonair_ingest
 import rag_engine
+import ratelimit
 import taxonomy
 import vector_store
 from live_stream_ingest import live_manager
@@ -65,7 +67,9 @@ logger = logging.getLogger("api")
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 
-_sessions: dict[str, list[dict]] = {}
+_sessions = ratelimit.SessionStore(ttl_seconds=config.CHAT_SESSION_TTL_SECONDS, max_sessions=config.CHAT_MAX_SESSIONS)
+_chat_limiter = ratelimit.RateLimiter(config.CHAT_RATE_PER_MINUTE, config.CHAT_RATE_PER_DAY,
+                                      config.CHAT_GLOBAL_PER_DAY)
 
 
 class ChatRequest(BaseModel):
@@ -194,18 +198,32 @@ async def _log_requests(request: Request, call_next):
 # ---------------------------------------------------------------------------
 
 @app.post("/chat", response_model=ChatResponse)
-def chat(req: ChatRequest):
+def chat(req: ChatRequest, request: Request):
     """Answer a question from the corpus. Runs in a worker thread (blocking model calls)."""
-    sid = req.session_id or str(uuid.uuid4())
-    history = _sessions.setdefault(sid, [])[-6:]
+    message = (req.message or "").strip()
+    if not message:
+        return JSONResponse(status_code=400, content={"error": "Please type a question."})
+    if config.CHAT_MAX_CHARS and len(message) > config.CHAT_MAX_CHARS:
+        return JSONResponse(status_code=400, content={
+            "error": f"Questions are limited to {config.CHAT_MAX_CHARS} characters ({len(message)} sent)."})
+    who = ratelimit.client_id(request.client.host if request.client else "",
+                              request.headers.get("x-forwarded-for"), config.TRUST_PROXY)
+    wait = _chat_limiter.check(who)
+    if wait is not None:
+        logger.warning("Chat rate limit hit for %s (retry in %ds)", who, wait)
+        return JSONResponse(status_code=429, headers={"Retry-After": str(wait)}, content={
+            "error": f"Too many questions. Please wait {wait} seconds and try again." if wait < 120 else
+                     "The daily question limit has been reached. Please try again later."})
+    sid = (req.session_id or "")[:64] or str(uuid.uuid4())
+    history = _sessions.get(sid)[-6:]
     with trace("REQ") as tid:
         try:
-            result = rag_engine.answer_query(req.message, history=history, genre=req.genre or None)
+            result = rag_engine.answer_query(message, history=history, genre=req.genre or None)
         except Exception as exc:
             logger.exception("Chat request failed: %s", exc)
-            return JSONResponse(status_code=500, content={"error": f"Internal error ({tid}): {exc}", "trace_id": tid})
-    _sessions[sid] = (_sessions[sid] + [{"role": "user", "content": req.message},
-                                       {"role": "model", "content": result["answer"]}])[-20:]
+            return JSONResponse(status_code=500, content={"error": f"Internal error (trace {tid}). Please try again.",
+                                                          "trace_id": tid})
+    _sessions.append(sid, [{"role": "user", "content": message}, {"role": "model", "content": result["answer"]}])
     return ChatResponse(reply=result["answer"], sources=result["sources"], filters=result["filters_applied"],
                         session_id=sid, mode=result["mode"], insufficient_context=result["insufficient_context"],
                         trace_id=result["trace_id"], cited=result.get("cited", []),
@@ -324,7 +342,7 @@ def broadcast_detail(source_file: str):
     b = vector_store.get_broadcast(source_file)
     if not b:
         return JSONResponse(status_code=404, content={"error": f"No broadcast {source_file}"})
-    b["has_audio"] = vector_store.resolve_audio_path(b["source_file"])[1]
+    b["has_audio"] = vector_store.audio_available(b["source_file"])
     return b
 
 
@@ -418,16 +436,42 @@ def ingest_status():
     }
 
 
+_LOCAL_HOSTS = ("127.0.0.1", "::1", "localhost", "testclient")
+_PROXY_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip")
+
+
+def _is_direct_local(request: Request) -> bool:
+    """True only for a client on this machine talking to the server directly. A reverse proxy (Hugging Face
+    Spaces, nginx, ...) connects from a local address too, but adds forwarding headers, so proxied requests
+    from the internet never count as local."""
+    host = request.client.host if request.client else ""
+    return host in _LOCAL_HOSTS and not any(h in request.headers for h in _PROXY_HEADERS)
+
+
+def _token_ok(request: Request) -> bool:
+    token = config.INGEST_ADMIN_TOKEN
+    return bool(token) and hmac.compare_digest(request.headers.get("x-admin-token", "").encode(), token.encode())
+
+
 def _admin_denied(request: Request) -> Optional[JSONResponse]:
-    """None when the request may control ingestion (token configured, local client, matching header)."""
+    """None when the request may control ingestion: an admin token is configured and the request carries it."""
     if not config.INGEST_ADMIN_TOKEN:
         return JSONResponse(status_code=403, content={"error": "Ingestion trigger is disabled (set INGEST_ADMIN_TOKEN "
                                                                "in .env, or run: python newsonair_ingest.py)"})
-    client_host = request.client.host if request.client else ""
-    if client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
-        return JSONResponse(status_code=403, content={"error": "Ingestion can only be started from the server machine"})
-    if request.headers.get("x-admin-token", "") != config.INGEST_ADMIN_TOKEN:
+    if not _token_ok(request):
         return JSONResponse(status_code=401, content={"error": "Invalid admin token"})
+    return None
+
+
+def _control_denied(request: Request, what: str) -> Optional[JSONResponse]:
+    """Stream control and the AI connection check: with an admin token configured, the token is required
+    (from anywhere); without one, only a direct local client may use them (local development)."""
+    if config.INGEST_ADMIN_TOKEN:
+        if not _token_ok(request):
+            return JSONResponse(status_code=401, content={"error": f"Admin token required to {what}"})
+        return None
+    if not _is_direct_local(request):
+        return JSONResponse(status_code=403, content={"error": f"Set INGEST_ADMIN_TOKEN on the server to {what} remotely"})
     return None
 
 
@@ -586,13 +630,11 @@ def ai_status():
 @app.post("/ai/check")
 def ai_check(request: Request):
     """Send one minimal real generation request per configured model and record the result.
-    Server machine only (and the admin token when one is configured); at most one check per 30 s."""
+    Admin token when one is configured, otherwise direct local clients only; at most one check per 30 s."""
     import ai_health
-    client_host = request.client.host if request.client else ""
-    if client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
-        return JSONResponse(status_code=403, content={"error": "The connection check can only be run from the server machine"})
-    if config.INGEST_ADMIN_TOKEN and request.headers.get("x-admin-token", "") != config.INGEST_ADMIN_TOKEN:
-        return JSONResponse(status_code=401, content={"error": "Admin token required"})
+    denied = _control_denied(request, "run the connection check")
+    if denied:
+        return denied
     return ai_health.check_connection()
 
 
@@ -623,6 +665,7 @@ def health():
         "corpus_date_range": {"from": lo, "to": hi},
         "stream": stream,
         "stream_control": {"requires_token": bool(config.INGEST_ADMIN_TOKEN)},
+        "public_mode": config.PUBLIC_MODE,
     }
 
 
@@ -645,6 +688,11 @@ def get_audio(faiss_id: int):
     except ValueError:
         return JSONResponse(status_code=403, content={"error": "Access denied: path escapes audio directory"})
     if not exists:
+        remote = vector_store.remote_audio_url(source_file)
+        if remote:
+            # Not stored on this server (e.g. a deployment without the audio archive): the browser plays the
+            # publisher's original recording; segment timestamps are positions in that same file.
+            return RedirectResponse(remote, status_code=307)
         return JSONResponse(status_code=404, content={"error": f"Audio file not found on disk for segment {faiss_id}"})
     with open(target_abs, "rb") as f:
         header = f.read(12)
@@ -657,14 +705,9 @@ def get_audio(faiss_id: int):
 # ---------------------------------------------------------------------------
 
 def _stream_denied(request: Request) -> Optional[JSONResponse]:
-    """Live ingestion runs ASR continuously: only the server machine may start it (and, when an admin
-    token is configured, only with that token)."""
-    client_host = request.client.host if request.client else ""
-    if client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
-        return JSONResponse(status_code=403, content={"error": "Live ingestion can only be controlled from the server machine"})
-    if config.INGEST_ADMIN_TOKEN and request.headers.get("x-admin-token", "") != config.INGEST_ADMIN_TOKEN:
-        return JSONResponse(status_code=401, content={"error": "Admin token required to control live ingestion"})
-    return None
+    """Live ingestion runs ASR continuously and fetches a caller-supplied URL: admin token when one is
+    configured, otherwise direct local clients only."""
+    return _control_denied(request, "control live ingestion")
 
 
 @app.post("/stream/check")
