@@ -41,27 +41,116 @@ Archive and live input share **one** processing, storage and RAG path.
 | Taxonomy | One genre configuration (18 genres, ids + names), rule-based classification with secondary tags, broadcast types from titles | `taxonomy.py` |
 | Coverage | Actual coverage from indexed records, kept apart from the configured reporting window; missing dates classified | `analytics.py` |
 | Analytics | Dashboard with dataset / coverage / ingestion / RAG KPIs and charts, filters, table views, dark mode | `analytics.py`, `static/analytics.html`, `static/charts.js` |
-| Tests | 116 offline tests (live pipeline via ffmpeg or PyAV, RAG, articles, storage, API, broadcasts, date-range ingestion, taxonomy, coverage, analytics, live controls) | `tests/` |
+| Tests | 133 offline tests (live pipeline via ffmpeg or PyAV, RAG, articles, storage, API, broadcasts, date-range ingestion, taxonomy, coverage, analytics, live controls) | `tests/` |
 
 Not yet implemented: multilingual (Hindi/regional) RAG — planned as the next phase, after the realtime pipeline is stable on a real stream.
 
 ## Setup
 
+### Requirements
+
+| | |
+|---|---|
+| Python | 3.11 (tested). 3.12+ should work if the pinned wheels are available for it. |
+| OS | Windows, Linux or macOS. Commands below show Windows first. |
+| FFmpeg | Recommended, not required. Without it, audio is decoded through PyAV (bundled with faster-whisper) and the high-pass/loudness filters are skipped. Install with `winget install Gyan.FFmpeg`, `sudo apt install ffmpeg` or `brew install ffmpeg`; check with `ffmpeg -version`. |
+| Disk | About 2-5 GB for Python packages (PyTorch is most of it; CUDA builds are larger) plus about 1 GB of models downloaded on first use. Downloaded bulletin audio adds about 8 MB per bulletin. |
+| Network | Needed on first run (packages, Hugging Face models) and for NewsOnAIR ingestion. |
+| GPU | Optional. Everything runs on CPU; a CUDA GPU speeds up transcription (`VANI_ASR_DEVICE=cuda`, `VANI_ASR_COMPUTE_TYPE=float16`). |
+
+### 1. Get the code and install dependencies
+
 ```bash
+git clone https://github.com/Dazaiful71/AirInsight-VaniStream.git
+cd AirInsight-VaniStream
+
 python -m venv venv
-.\venv\Scripts\activate          # Windows  (Linux/macOS: source venv/bin/activate)
+.\venv\Scripts\activate          # Windows   (Linux/macOS: source venv/bin/activate)
+python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-FFmpeg must be on your PATH (`winget install Gyan.FFmpeg`, `sudo apt install ffmpeg` or `brew install ffmpeg`; check with `ffmpeg -version`).
+On Linux without an NVIDIA GPU you can save a few GB by installing the CPU build of PyTorch first (on Windows and macOS the default wheel is already CPU-only):
 
-Configuration lives in `config.py`; override anything with environment variables or a `.env` file. Start from the template:
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -r requirements.txt
+```
+
+### 2. Configure
+
+Configuration lives in `config.py`; any value can be overridden with an environment variable or a `.env` file in the project root. Start from the template:
 
 ```bash
 copy .env.example .env      # Windows   (cp .env.example .env on Linux/macOS)
 ```
 
-Models are downloaded from Hugging Face on first use (faster-whisper `small` is about 470 MB, MiniLM about 90 MB) and cached outside the repo.
+Everything is optional. The settings you are most likely to change:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `GEMINI_API_KEY` | empty | Enables generated answers. Without it, answers are direct quotes from the sources (extractive mode). See [Gemini](#4-gemini-optional). |
+| `VANI_DATE_ANCHOR` | `today` | `today`: "yesterday" means the real previous date. `corpus`: relative dates are measured from the newest date in the data (useful for archive demos). |
+| `VANI_ASR_MODEL` / `VANI_ASR_DEVICE` | `small` / `cpu` | Whisper model size and device for transcription. |
+| `LIVE_STREAM_URL` | empty | Direct audio stream for live ingestion (see [Live ingestion](#3-live-ingestion)). |
+| `INGEST_ADMIN_TOKEN` | empty | Enables the ingestion controls in the web UI's **Data** tab. |
+
+Never commit `.env`; it is excluded by `.gitignore`.
+
+### 3. Build the data
+
+The repository contains code, transcripts and evaluation data, but **not** the database, the search index or audio (`news_store.db`, `faiss_index.bin`, `output/audio/`). They are generated locally and excluded by `.gitignore`. Without them the server starts, but there is nothing to search. Pick one:
+
+**A. Quick demo (a few minutes, no NewsOnAIR access needed).** Indexes the 11 demo articles in `data/demo_articles.json` and the sample transcripts listed in `output/metadata.csv`:
+
+```bash
+python ingest_pipeline.py --reindex --fast
+```
+
+**B. Real NewsOnAIR data.** Downloads and indexes real articles and English bulletins. The October-November 2026 bulletin transcripts are already in `output/text/`, so for those dates the audio is downloaded again but **not** re-transcribed:
+
+```bash
+python newsonair_ingest.py --articles 10 --broadcasts 1                         # small test batch first
+python newsonair_ingest.py --from 2026-10-01 --to 2026-11-02 --types midday,news-at-nine,evening
+python newsonair_ingest.py --status                                             # what is indexed
+```
+
+See [Quick start: real NewsOnAIR data](#quick-start-real-newsonair-data) and [Date-range ingestion](#date-range-ingestion) for all options. Re-running is incremental.
+
+Models are downloaded from Hugging Face on first use and cached outside the repo (`~/.cache/huggingface`): MiniLM embeddings about 90 MB, the fast genre classifier about 300 MB, faster-whisper `small` about 470 MB (only when transcribing).
+
+### 4. Run
+
+```bash
+uvicorn chatbot_api:app --port 8000
+```
+
+Open http://localhost:8000. The embedding model loads in the background at startup (about 15-30 s on CPU, longer on the very first run while it downloads); the first question may wait for it. Check the server with:
+
+```bash
+curl http://localhost:8000/health
+python vector_store.py --stats       # counts by source and mode
+python vector_store.py --check       # FAISS and SQLite agree
+```
+
+### 5. Run the tests
+
+```bash
+python -m pytest
+```
+
+The 133 tests run offline in about a minute: models are replaced by deterministic stand-ins and each test uses its own temporary database, so they need no data, no network and no API key.
+
+### Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `OSError: [WinError 1114] ... torch\lib\c10.dll` | On some Windows setups, loading SciPy (pulled in by `nltk`) before PyTorch makes PyTorch's DLL fail. `nlp_pipeline.py` imports `torch` first to avoid it. If you see it in your own script, add `import torch` before other imports. |
+| `/chat` or `/timeline` returns 500 right after startup | Check the server log for `Model warm-up failed`. It is usually the error above or a failed model download (no network). |
+| Answers say there is no information / `/health` shows 0 segments | The database is empty. Build it with step 3. |
+| `Address already in use` | Another server is on port 8000. Use `--port 8001`, or stop the other process. |
+| `/dedup` returns `{"error": "no report"}` | The deduplication report is written by `ingest_pipeline.py`. Run step 3A. |
+| Answers are direct quotes, not generated text | No `GEMINI_API_KEY`, or every model is out of quota. `GET /ai/status` says which. |
 
 ## Running
 
