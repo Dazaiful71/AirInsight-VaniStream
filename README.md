@@ -153,7 +153,20 @@ The 133 tests run offline in about a minute: models are replaced by deterministi
 | Answers are direct quotes, not generated text | No `GEMINI_API_KEY`, or every model is out of quota. `GET /ai/status` says which. |
 | `429 Too many questions` | The per-visitor chat limit (`VANI_CHAT_RATE_PER_MINUTE`, `VANI_CHAT_RATE_PER_DAY`). Raise or set to 0 for local use. |
 
-## Deployment (free: Hugging Face Spaces)
+## Put it online from your PC (free, no account)
+
+`start_public.ps1` runs the server in public mode and opens a free [Cloudflare quick tunnel](https://try.cloudflare.com), which gives a public `https://<random>.trycloudflare.com` link to the app on this PC.
+
+```powershell
+winget install --id Cloudflare.cloudflared -e      # once
+powershell -ExecutionPolicy Bypass -File .\start_public.ps1
+```
+
+The site is online while that window is open and the PC is on; press Enter to take it offline. The link changes on every start. Visitors cannot reach ingestion or stream controls (requests through the tunnel never count as local), chat is rate-limited per visitor, and audio is served from this PC or redirected to NewsOnAIR.
+
+## Deployment (Docker; e.g. Hugging Face Spaces)
+
+> **Note (Dec 2026):** Hugging Face now requires a paid PRO plan for Docker Spaces; free accounts can host static Spaces only. The image below still runs on any Docker host.
 
 The web server runs as a Docker container. The free Hugging Face Spaces CPU tier (2 vCPU, 16 GB RAM) is enough: the server uses about 600 MB of RAM. Ingestion (Whisper transcription) is **not** run on the Space; ingest locally, then redeploy the updated index.
 
