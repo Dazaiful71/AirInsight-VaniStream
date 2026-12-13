@@ -23,20 +23,26 @@ import os
 import sys
 from typing import Optional
 
+import re
+
 import nltk
 import numpy as np
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
-)
-logger = logging.getLogger("nlp_pipeline")
+import config
 
+logger = logging.getLogger("nlp")
+
+_PUNKT_OK = True
 try:
     nltk.data.find("tokenizers/punkt_tab")
 except LookupError:
     logger.info("Downloading NLTK punkt_tab tokenizer data...")
-    nltk.download("punkt_tab", quiet=True)
+    try:
+        _PUNKT_OK = bool(nltk.download("punkt_tab", quiet=True))
+    except Exception:
+        _PUNKT_OK = False
+    if not _PUNKT_OK:
+        logger.warning("NLTK punkt_tab unavailable; using regex sentence splitter")
 
 GENRE_LABELS = [
     "Politics", "Economy", "Science & Technology", "Sports",
@@ -46,9 +52,9 @@ GENRE_LABELS = [
 
 DEFAULT_CLASSIFIER_MODEL = "facebook/bart-large-mnli"
 FAST_CLASSIFIER_MODEL = "cross-encoder/nli-MiniLM2-L6-H768"
-EMBEDDING_MODEL = "all-MiniLM-L6-v2"
+EMBEDDING_MODEL = config.EMBEDDING_MODEL
 FINETUNED_MODEL_PATH = os.path.join("models", "air-genre-classifier")
-DEFAULT_MMR_THRESHOLD = 0.85
+DEFAULT_MMR_THRESHOLD = config.MMR_THRESHOLD
 
 _classifier_pipeline = None
 _embedding_model = None
@@ -57,8 +63,13 @@ _finetuned_classifier: Optional[tuple] = None  # (model, tokenizer, id2label) or
 
 def segment_sentences(text: str) -> list[str]:
     """Split raw transcript text into individual sentences using NLTK."""
-    text = text.lstrip('\ufeff')
-    sentences = nltk.sent_tokenize(text)
+    text = " ".join(text.lstrip('\ufeff').split())
+    if not text:
+        return []
+    try:
+        sentences = nltk.sent_tokenize(text)
+    except LookupError:
+        sentences = re.split(r"(?<=[.!?\u0964])\s+", text)
     return [s.strip() for s in sentences if s.strip()]
 
 
@@ -229,48 +240,50 @@ def mmr_novelty_filter_detailed(
         where rejections is a list of dicts:
         {"rejected_text": str, "matched_text": str, "cosine_score": float, "matched_source_idx": int}
     """
-    norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
-    norms = np.where(norms == 0, 1, norms)
-    normed = embeddings / norms
+    def _unit(m: np.ndarray) -> np.ndarray:
+        n = np.linalg.norm(m, axis=1, keepdims=True)
+        return m / np.where(n == 0, 1, n)
 
+    normed = _unit(np.asarray(embeddings, dtype=np.float32))
+
+    # Similarity of every new sentence to the stored corpus, computed in one matmul.
     if existing_embeddings is not None and len(existing_embeddings) > 0:
-        ex_norms = np.linalg.norm(existing_embeddings, axis=1, keepdims=True)
-        ex_norms = np.where(ex_norms == 0, 1, ex_norms)
-        pool = list(existing_embeddings / ex_norms)
-        if existing_texts and len(existing_texts) == len(existing_embeddings):
-            pool_texts = list(existing_texts)
+        existing = _unit(np.asarray(existing_embeddings, dtype=np.float32))
+        sims_existing = normed @ existing.T
+        if existing_texts and len(existing_texts) == len(existing):
+            existing_labels = list(existing_texts)
         else:
-            pool_texts = [f"Existing segment #{idx+1}" for idx in range(len(existing_embeddings))]
+            existing_labels = [f"Existing segment #{idx+1}" for idx in range(len(existing))]
     else:
-        pool = []
-        pool_texts = []
+        sims_existing = None
+        existing_labels = []
 
     novel_indices: list[int] = []
     rejections: list[dict] = []
 
     for i in range(len(normed)):
-        if pool:
-            pool_matrix = np.vstack(pool)
-            sims = pool_matrix @ normed[i]
-            best_idx = int(np.argmax(sims))
-            max_sim = float(sims[best_idx])
-        else:
-            max_sim = -1.0
-            best_idx = -1
+        best_sim, best_text, best_idx = -1.0, "", -1
+        if sims_existing is not None and sims_existing.shape[1]:
+            j = int(np.argmax(sims_existing[i]))
+            best_sim, best_text, best_idx = float(sims_existing[i, j]), existing_labels[j], j
+        if novel_indices:  # also compare with sentences accepted earlier in this batch
+            batch_sims = normed[novel_indices] @ normed[i]
+            k = int(np.argmax(batch_sims))
+            if float(batch_sims[k]) > best_sim:
+                best_sim = float(batch_sims[k])
+                best_text = sentences[novel_indices[k]]
+                best_idx = len(existing_labels) + k
 
-        if max_sim >= threshold:
-            logger.debug("DUPLICATE (sim=%.3f): %s", max_sim, sentences[i][:80])
-            matched_str = pool_texts[best_idx] if 0 <= best_idx < len(pool_texts) else ""
+        if best_sim >= threshold:
+            logger.debug("DUPLICATE (sim=%.3f): %s", best_sim, sentences[i][:80])
             rejections.append({
                 "rejected_text": sentences[i],
-                "matched_text": matched_str,
-                "cosine_score": round(max_sim, 4),
+                "matched_text": best_text,
+                "cosine_score": round(best_sim, 4),
                 "matched_source_idx": best_idx,
             })
         else:
             novel_indices.append(i)
-            pool.append(normed[i])
-            pool_texts.append(sentences[i])
 
     return novel_indices, rejections
 

@@ -268,25 +268,24 @@ def transcribe_audio(
     model_name: str,
     device: str,
 ) -> str:
-    if transcriber == "faster-whisper":
-        try:
-            from faster_whisper import WhisperModel
-        except ImportError as exc:
-            raise RuntimeError("faster-whisper is not installed") from exc
-        model = WhisperModel(model_name, device=device, compute_type="int8")
-        segments, _info = model.transcribe(audio_path)
-        return " ".join(seg.text.strip() for seg in segments).strip()
+    """Transcribe one bulletin. Uses the shared, cached model (see transcriber.py)."""
+    return transcribe_audio_detailed(audio_path, transcriber, model_name, device).text
 
-    if transcriber == "whisper":
-        try:
-            import whisper
-        except ImportError as exc:
-            raise RuntimeError("openai-whisper is not installed") from exc
-        model = whisper.load_model(model_name)
-        result = model.transcribe(audio_path)
-        return (result.get("text") or "").strip()
 
-    raise RuntimeError(f"Unknown transcriber: {transcriber}")
+def transcribe_audio_detailed(audio_path: str, transcriber: str, model_name: str, device: str):
+    """Return a transcriber.TranscriptionResult with segment and word timestamps."""
+    from transcriber import get_transcriber
+    return get_transcriber(backend=transcriber, model=model_name, device=device).transcribe(audio_path)
+
+
+def save_segments_json(transcript_path: str, result) -> str:
+    """Write `<transcript>.segments.json` next to the .txt so ingestion can
+    attach audio start/end times to every sentence."""
+    import json
+    seg_path = os.path.splitext(transcript_path)[0] + ".segments.json"
+    with open(seg_path, "w", encoding="utf-8") as fh:
+        json.dump(result.to_json(), fh, ensure_ascii=False)
+    return seg_path
 
 
 def parse_month_arg(month_arg: str) -> tuple[str, str]:
@@ -366,9 +365,9 @@ def main() -> int:
     parser.add_argument("--max-pages", type=int, default=200, help="Max pagination pages")
     parser.add_argument("--list-categories", action="store_true", help="List categories and exit")
     parser.add_argument("--transcribe", action="store_true", help="Transcribe audio to text")
-    parser.add_argument("--transcriber", default="faster-whisper", help="faster-whisper|whisper")
-    parser.add_argument("--model", default="base", help="Whisper model name")
-    parser.add_argument("--device", default="cpu", help="cpu|cuda")
+    parser.add_argument("--transcriber", default=None, help="faster-whisper|whisper (default: VANI_ASR_BACKEND)")
+    parser.add_argument("--model", default=None, help="Whisper model name (default: VANI_ASR_MODEL)")
+    parser.add_argument("--device", default=None, help="cpu|cuda (default: VANI_ASR_DEVICE)")
     parser.add_argument("--dedupe", action="store_true", help="Remove overlap vs previous bulletin")
     parser.add_argument("--user-agent", default=DEFAULT_UA, help="HTTP user agent")
     args = parser.parse_args()
@@ -447,12 +446,13 @@ def main() -> int:
         transcript_path = ""
         transcript_text = ""
         if args.transcribe:
-            transcript_text = transcribe_audio(
-                audio_path,
-                args.transcriber,
-                args.model,
-                args.device,
-            )
+            result = None
+            try:
+                result = transcribe_audio_detailed(audio_path, args.transcriber, args.model, args.device)
+                transcript_text = result.text
+            except Exception as exc:  # one bad file must not stop the whole scrape
+                print(f"WARNING: transcription failed for {audio_path}: {exc}")
+            raw_text = transcript_text
             if args.dedupe:
                 transcript_text = strip_overlap(prev_text, transcript_text)
             prev_text = transcript_text
@@ -463,6 +463,9 @@ def main() -> int:
                 os.makedirs(os.path.dirname(transcript_path), exist_ok=True)
                 with open(transcript_path, "w", encoding="utf-8") as handle:
                     handle.write(transcript_text)
+                # Timestamps stay valid only if the text was not trimmed.
+                if result is not None and transcript_text == raw_text:
+                    save_segments_json(transcript_path, result)
 
         file_hash = sha256_file(audio_path)
         row = {

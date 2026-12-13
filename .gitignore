@@ -78,3 +78,9 @@ Thumbs.db
 desktop.ini
 *.tmp
 *.log
+
+# VaniStream runtime
+logs/
+*.tmp
+eval/rag_eval_report.json
+!.env.example
