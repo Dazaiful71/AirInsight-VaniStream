@@ -39,6 +39,11 @@ body { font-size: 15px; line-height: 1.5; }
 .live-cfg .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; }
 .live-cfg .row label { flex: 1; min-width: 180px; }
 .live-src { color: var(--muted); }
+.live-sugg { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--muted); }
+.live-sugg button { border: 1px solid var(--line); border-radius: 999px; padding: 4px 11px; background: var(--bg); color: var(--ink); font: inherit; font-size: 12px; cursor: pointer; transition: border-color .15s, background-color .15s; }
+.live-sugg button:hover { border-color: var(--ink); }
+.live-sugg button[aria-pressed="true"] { border-color: var(--accent-strong); background: var(--accent-strong); color: #fff; }
+.live-sugg button small { opacity: .75; font-size: 10.5px; }
 .live-ok { color: var(--accent); }
 .live .err { color: var(--danger); font-size: 12.5px; margin-top: 6px; }
 .live .err:empty { display: none; }
@@ -397,11 +402,12 @@ mark { background: var(--mark); color: inherit; }
             <div class="live-facts tnum" id="liveFacts" hidden></div>
             <div class="live-cfg" id="liveCfg" hidden>
               <div class="row">
-                <label>Stream URL<input id="streamUrl" type="url" inputmode="url" autocomplete="off" placeholder="https://… (.mp3, .aac or .m3u8)" oninput="liveUrlChanged()"></label>
+                <label>Stream URL<input id="streamUrl" type="url" inputmode="url" autocomplete="off" placeholder="https://… (.mp3, .aac or .m3u8), or pick a station below" list="streamSuggest" oninput="liveUrlChanged()"><datalist id="streamSuggest"></datalist></label>
                 <label>On air (optional)<select id="liveProg"><option value="">Not specified: Other / Unclassified</option><option>Midday News</option><option>News at Nine</option><option>Hourly News</option><option>Morning News</option><option>Evening News</option></select></label>
                 <label id="liveTokWrap" hidden>Admin token<input id="liveTok" type="password" autocomplete="off"></label>
                 <button class="btn ghost sm" onclick="checkStream()">Check stream</button>
               </div>
+              <div class="live-sugg" id="liveSugg" role="group" aria-label="Suggested AIR streams"><span>Suggested:</span></div>
               <div class="live-src" id="liveSrc"></div>
             </div>
             <div class="err" id="liveErr" role="alert"></div>
@@ -949,10 +955,40 @@ let liveRunning = false, lastSeg = null, liveCfg = null, liveBusy = false;
 const ago = iso => { if (!iso) return 'never'; const s = Math.max(0, Math.round((Date.now() - new Date(iso)) / 1000)); return s < 60 ? s + ' s ago' : s < 3600 ? Math.round(s / 60) + ' min ago' : clock(iso); };
 function toggleLiveCfg(force) {
   const open = force != null ? force : $('liveCfg').hidden;
+  if (open) renderStreamSuggestions();
   $('liveCfg').hidden = !open; $('liveCfgBtn').setAttribute('aria-expanded', open);
   $('liveCfgBtn').textContent = open ? 'Hide settings' : 'Settings';
 }
-function liveUrlChanged() { liveSrcText(); $('liveErr').textContent = ''; }
+// Official All India Radio live streams (from akashvani.gov.in/radio/live.php), checked with /stream/check.
+// Live News 24x7 is AIR's all-news channel; FM Gold stations carry the national news bulletins.
+const AIR_STREAMS = [
+  { name: 'Live News 24x7', note: 'news', url: 'https://d3r9rhourdc02u.cloudfront.net/assets/radio/airdelhi01/air001_Auto.m3u8' },
+  { name: 'FM Gold Delhi', note: 'news + music', url: 'https://d3r9rhourdc02u.cloudfront.net/assets/radio/airdelhi03/air003_Auto.m3u8' },
+  { name: 'FM Gold Mumbai', url: 'https://d3r9rhourdc02u.cloudfront.net/assets/radio/airmum01/air049_Auto.m3u8' },
+  { name: 'FM Gold Kolkata', url: 'https://d3r9rhourdc02u.cloudfront.net/assets/radio/airkol06/air070_Auto.m3u8' },
+  { name: 'FM Gold Chennai', url: 'https://radio.wavespb.com/live/84ad819b3f45dc08/84ad819b3f45dc08.m3u8' },
+  { name: 'AIR Delhi Indraprastha', url: 'https://d3r9rhourdc02u.cloudfront.net/assets/radio/airdelhi06/air006_Auto.m3u8' },
+  { name: 'Vividh Bharati', note: 'music', url: 'https://radio.wavespb.com/live/146ed6ec6dea5a24/146ed6ec6dea5a24.m3u8' },
+  { name: 'FM Rainbow Delhi', note: 'music', url: 'https://d3r9rhourdc02u.cloudfront.net/assets/radio/airdelhi02/air002_Auto.m3u8' },
+];
+function renderStreamSuggestions() {
+  const box = $('liveSugg'); if (!box || box.dataset.ready) return;
+  box.dataset.ready = '1';
+  $('streamSuggest').innerHTML = AIR_STREAMS.map(s => `<option value="${esc(s.url)}">${esc(s.name)}</option>`).join('');
+  AIR_STREAMS.forEach(s => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.dataset.url = s.url; b.setAttribute('aria-pressed', 'false');
+    b.title = s.url;
+    b.innerHTML = esc(s.name) + (s.note ? ` <small>${esc(s.note)}</small>` : '');
+    b.onclick = () => { $('streamUrl').value = s.url; liveUrlChanged(); checkStream(); };
+    box.appendChild(b);
+  });
+}
+function markStreamSuggestion() {
+  const u = $('streamUrl').value.trim();
+  document.querySelectorAll('#liveSugg button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.url === u)));
+}
+function liveUrlChanged() { delete $('liveSrc').dataset.touched; liveSrcText(); markStreamSuggestion(); $('liveErr').textContent = ''; }
 function liveSrcText() {
   const typed = $('streamUrl').value.trim();
   $('liveSrc').innerHTML = typed ? 'Using the URL entered above.'
@@ -972,13 +1008,14 @@ async function checkStream() {
   const u = $('streamUrl').value.trim();
   if (!validUrl(u)) { $('liveErr').textContent = 'That is not a valid stream URL (http, https, rtmp or rtsp).'; return; }
   $('liveSrc').textContent = 'Checking the stream…';
+  $('liveSrc').dataset.touched = '1';  // keep the result visible: the status poll must not overwrite it
   try {
     const r = await fetch('/stream/check', { method: 'POST', headers: liveHeaders(), body: JSON.stringify(u ? { url: u } : {}) });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || r.status);
     $('liveErr').textContent = d.ok ? '' : d.detail;
     $('liveSrc').innerHTML = d.ok ? `<span class="live-ok">Stream OK:</span> ${esc(d.detail)} (${d.source === 'configured' ? 'configured stream' : 'entered URL'})` : (d.source === 'configured' ? 'Configured stream: ' + esc(d.url || '') : 'Entered URL could not be used.');
-  } catch (e) { $('liveErr').textContent = 'Check failed: ' + e.message; liveSrcText(); }
+  } catch (e) { $('liveErr').textContent = 'Check failed: ' + e.message; delete $('liveSrc').dataset.touched; liveSrcText(); }
 }
 async function toggleLive() {
   if (liveBusy) return;

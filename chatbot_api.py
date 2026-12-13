@@ -144,7 +144,18 @@ def _startup():
             logger.info("Corpus: %d segments, %d vectors, dates %s..%s", c["sqlite_rows"], c["faiss_vectors"], lo, hi)
         except Exception as exc:
             logger.error("Store check failed: %s", exc)
-        rag_engine.get_generation_mode()
+        # Load the native-code libraries (torch, nltk -> scipy/sklearn/pandas/pyarrow, sentence-transformers
+        # -> datasets/pyarrow) first, on the main thread, before the Gemini SDK (gRPC) and before requests are
+        # served. On Windows, loading pyarrow after google-generativeai crashed the process (access violation
+        # in pyarrow's DLL initialisation).
+        t0 = time.perf_counter()
+        try:
+            import nlp_pipeline  # noqa: F401
+            import sentence_transformers  # noqa: F401
+            logger.info("Libraries loaded in %.1fs", time.perf_counter() - t0)
+        except Exception as exc:
+            logger.warning("Library preload failed: %s", exc)
+        rag_engine.get_generation_mode()  # loads google-generativeai/gRPC: must come after the preload above
         # Load the embedding model now (in the background) so the first question does not pay for it.
         import threading
 
