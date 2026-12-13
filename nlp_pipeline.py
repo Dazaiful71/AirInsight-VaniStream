@@ -25,6 +25,13 @@ from typing import Optional
 
 import re
 
+# Load torch before nltk: nltk pulls in scipy, whose OpenMP runtime can make torch's
+# c10.dll fail to initialise on Windows (WinError 1114) if torch is loaded afterwards.
+try:
+    import torch  # noqa: F401
+except ImportError:
+    pass
+
 import nltk
 import numpy as np
 
