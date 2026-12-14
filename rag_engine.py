@@ -114,7 +114,8 @@ night around latest recent recently last past this that which who how all some a
 can you i us we say said around hrs hours hour am pm ist by with into
 explain describe elaborate compare comparison contrast summarise summarize detail detailed details developments
 development background context implications implication consequences why missing information know
-two three both newsonair akashvani air reported report reports say says""".split())
+two three both newsonair akashvani air reported report reports say says
+broadcast broadcasts broadcasted aired air telecast programme program""".split())
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +133,8 @@ class QueryFilters:
     latest: bool = False
     topic: str = ""                   # query with dates/times/filler removed
     source_category: Optional[str] = None  # publisher category, e.g. NewsOnAIR "National" / "Regional"
+    broadcast_type: Optional[str] = None   # programme named in the question: taxonomy id, e.g. "midday"
+    dates: list = field(default_factory=list)  # 2+ separate dates named ("4 Nov and 9 Nov"): search only those days
 
     def describe(self) -> str:
         parts = []
@@ -143,6 +146,10 @@ class QueryFilters:
             parts.append(f"genre={self.genre}")
         if self.source_category:
             parts.append(f"source_category={self.source_category}")
+        if self.broadcast_type:
+            parts.append(f"programme={self.broadcast_type}")
+        if self.dates:
+            parts.append(f"dates={','.join(self.dates)}")
         if self.genre_hint and not self.genre:
             parts.append(f"genre_hint={self.genre_hint}")
         if self.latest:
@@ -371,20 +378,71 @@ def _source_category(query: str) -> Optional[str]:
     return None
 
 
+def _broadcast_type(query: str) -> tuple[Optional[str], str]:
+    """The programme named in the question ("Midday News", "News at Nine") as a taxonomy id,
+    plus the query with that name removed. Only full programme names count, so "midday" or
+    "evening" alone stays a time of day."""
+    import taxonomy
+    q = query.lower()
+    for tid, (_, aliases) in taxonomy.BROADCAST_TYPES.items():
+        for alias in sorted(aliases, key=len, reverse=True):
+            if not re.search(r"\b(news|bulletin)\b", alias):
+                continue
+            m = re.search(r"\b" + re.escape(alias) + r"\b", q)
+            if m:
+                return tid, (query[:m.start()] + " " + query[m.end():]).strip()
+    return None, query
+
+
+def _explicit_dates(query: str, today: datetime.date) -> list[str]:
+    """Every explicit calendar date in the question, in order ("4 November and 9 November 2026")."""
+    q = query.lower()
+    found = [(m.start(), m.group(1)) for m in re.finditer(r"\b(\d{4}-\d{2}-\d{2})\b", q)]
+    years = [int(y) for y in re.findall(r"\b(20\d{2})\b", q)]
+    year = years[-1] if years else today.year  # "4 November and 9 November 2026": the year applies to both
+    for m in re.finditer(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?" + _MONTH_RE + r"\b", q):
+        found.append((m.start(), (m.group(1), m.group(2))))
+    for m in re.finditer(r"\b" + _MONTH_RE + r"\s+(\d{1,2})(?:st|nd|rd|th)?\b", q):
+        if not any(abs(m.start() - s0) < 4 for s0, _ in found):
+            found.append((m.start(), (m.group(2), m.group(1))))
+    out = []
+    for _, v in sorted(found, key=lambda t: t[0]):
+        if isinstance(v, str):
+            iso = v
+        else:
+            day, month = v
+            mi = MONTHS.get(month[:4] if month.startswith("sept") else month[:3]) or MONTHS.get(month)
+            d = _mk_date(year, mi, int(day), today) if mi else None
+            if d and not years and d > today:
+                d = _mk_date(year - 1, mi, int(day), today)
+            if not d:
+                continue
+            iso = d.isoformat()
+        if iso not in out:
+            out.append(iso)
+    return out
+
+
 def parse_query(query: str, today: Optional[datetime.date] = None) -> QueryFilters:
     today = today or _anchor_today()
+    broadcast_type, rest = _broadcast_type(query)
     d_from, d_to = _parse_date_range(query, today)
-    h_from, h_to = _parse_time_range(query)
+    dates = _explicit_dates(query, today)
+    if len(dates) >= 2 and not re.search(r"\bbetween\b", query.lower()):
+        d_from, d_to = min(dates), max(dates)
+    else:
+        dates = []
+    h_from, h_to = _parse_time_range(rest)  # "Evening News" names a programme, not a time of day
     genre = _explicit_genre(query)
     source_category = _source_category(query)
-    topic = _topic_terms(query, genre)
+    topic = _topic_terms(rest, genre)
     if source_category:
         topic = " ".join(w for w in topic.split() if w not in SOURCE_CATEGORY_TERMS)
     return QueryFilters(
         date_from=d_from, date_to=d_to, hour_from=h_from, hour_to=h_to, genre=genre,
         genre_hint=None if genre else _extract_genre(query),
         latest=bool(re.search(r"\b(latest|recent|recently|newest|current)\b", query.lower())),
-        topic=topic, source_category=source_category,
+        topic=topic, source_category=source_category, broadcast_type=broadcast_type, dates=dates,
     )
 
 
@@ -475,14 +533,22 @@ def retrieve(query: str, f: Optional[QueryFilters] = None, top_k: Optional[int] 
     top_k = top_k or config.RAG_TOP_K
     logger.info("Query understanding: %s", f.describe())
 
-    ids = vector_store.metadata_prefilter(f.date_from, f.date_to, f.genre, hour_from=f.hour_from,
-                                          hour_to=f.hour_to, source_category=f.source_category)
+    def prefilter(genre, date_from=None, date_to=None):
+        kw = dict(hour_from=f.hour_from, hour_to=f.hour_to, source_category=f.source_category,
+                  broadcast_types=[f.broadcast_type] if f.broadcast_type else None)
+        if f.dates and date_from is None:  # separate days, not the range between them
+            out = []
+            for d in f.dates:
+                out += vector_store.metadata_prefilter(d, d, genre, **kw)
+            return sorted(set(out))
+        return vector_store.metadata_prefilter(date_from or f.date_from, date_to or f.date_to, genre, **kw)
+
+    ids = prefilter(f.genre)
     if not ids and f.source_category and relax_genre:
         logger.info("No documents in publisher category '%s'; searching all categories", f.source_category)
         f.source_category = None
-        ids = vector_store.metadata_prefilter(f.date_from, f.date_to, f.genre, hour_from=f.hour_from,
-                                              hour_to=f.hour_to)
-    has_filter = any([f.date_from, f.date_to, f.genre, f.hour_from is not None, f.source_category])
+        ids = prefilter(f.genre)
+    has_filter = any([f.date_from, f.date_to, f.genre, f.hour_from is not None, f.source_category, f.broadcast_type])
     logger.info("Metadata prefilter (SQLite): %d candidate segments%s", len(ids), "" if has_filter else " (whole corpus)")
     if not ids:
         return {"hits": [], "filters": f, "mode": "empty-filter"}
@@ -491,13 +557,17 @@ def retrieve(query: str, f: Optional[QueryFilters] = None, top_k: Optional[int] 
         newest = vector_store.latest_date(ids)
         if newest:
             f.date_from = f.date_to = newest
-            ids = vector_store.metadata_prefilter(newest, newest, f.genre, hour_from=f.hour_from, hour_to=f.hour_to,
-                                                  source_category=f.source_category)
+            ids = prefilter(f.genre, newest, newest)
             has_filter = True
             logger.info("'latest' resolved to %s: %d candidate segments", newest, len(ids))
 
     if not f.topic and (has_filter or f.latest):
-        hits = vector_store.browse(ids, limit=max(top_k, 8))
+        if len(f.dates) > 1:  # each named day gets its share of the browse
+            per_day = max(2, max(top_k, 8) // len(f.dates))
+            hits = _interleave_by_date(
+                [h for d in f.dates for h in vector_store.browse(prefilter(f.genre, d, d), limit=per_day)], f.dates)
+        else:
+            hits = vector_store.browse(ids, limit=max(top_k, 8))
         for h in hits:
             h.setdefault("score", None)
         logger.info("No topic words -> chronological browse of the filtered period (%d segments)", len(hits))
@@ -508,10 +578,23 @@ def retrieve(query: str, f: Optional[QueryFilters] = None, top_k: Optional[int] 
         # The classifier may have filed the story under a neighbouring genre: retry with genre as a hint.
         logger.info("No hits inside genre '%s'; retrying without the genre filter", f.genre)
         f.genre_hint, f.genre = f.genre, None
-        ids = vector_store.metadata_prefilter(f.date_from, f.date_to, None, hour_from=f.hour_from, hour_to=f.hour_to,
-                                              source_category=f.source_category)
+        ids = prefilter(None)
         hits = _hybrid_search(query, ids, f) if ids else []
+    if len(f.dates) > 1:
+        hits = _interleave_by_date(hits, f.dates)
     return {"hits": _limit_groups(_drop_near_duplicates(hits), top_k), "filters": f, "mode": "search"}
+
+
+def _interleave_by_date(hits: list[dict], dates: list[str]) -> list[dict]:
+    """For questions about several days, alternate the best hit of each day so every day is represented."""
+    queues = [[h for h in hits if h.get("date") == d] for d in dates]
+    rest = [h for h in hits if h.get("date") not in dates]
+    out = []
+    while any(queues):
+        for q in queues:
+            if q:
+                out.append(q.pop(0))
+    return out + rest
 
 
 def _drop_near_duplicates(hits: list[dict], threshold: float = 0.8) -> list[dict]:
@@ -837,17 +920,15 @@ def _probe_gemini() -> str:
     Uses a metadata lookup, not a generation call, so the probe is fast and does
     not spend generation quota.
     """
-    try:
-        import google.generativeai as genai
-    except ImportError:
-        return "FALLBACK (google-generativeai not installed)"
+    import gemini_client
+    if not gemini_client.sdk_available():
+        return "FALLBACK (google-genai not installed)"
     if not config.GEMINI_API_KEY:
         return "FALLBACK (no GEMINI_API_KEY)"
-    genai.configure(api_key=config.GEMINI_API_KEY)
     errors = []
     for name in gemini_models():
         try:
-            genai.get_model(f"models/{name}", request_options={"timeout": 20})
+            gemini_client.get_model(name, timeout=20)
             return "LIVE"
         except Exception as e:
             errors.append(f"{name}: {str(e)[:80]}")
@@ -880,21 +961,13 @@ def _generate_with_gemini(context: str, user_query: str, history: Optional[list[
     _last_model_used = None
     if get_generation_mode() != "LIVE":
         return ""
-    import google.generativeai as genai
-    genai.configure(api_key=config.GEMINI_API_KEY)
+    import gemini_client
     contents = []
     for turn in (history or [])[-4:]:
-        contents.append({"role": turn["role"], "parts": [turn["content"][:1500]]})
-    contents.append({"role": "user", "parts": [
-        f"Sources:\n{context}\n\nAnswer guidance: {guidance or answer_guidance('standard')}\n\nQuestion: {user_query}"]})
+        contents.append({"role": turn["role"], "text": turn["content"][:1500]})
+    contents.append({"role": "user", "text":
+        f"Sources:\n{context}\n\nAnswer guidance: {guidance or answer_guidance('standard')}\n\nQuestion: {user_query}"})
     import ai_health
-    # No SDK-level retry: a 429 used to be retried for minutes before the next model was tried.
-    opts = {"timeout": config.GEMINI_TIMEOUT_SECONDS}
-    try:
-        from google.api_core import retry as gretry
-        opts["retry"] = gretry.Retry(predicate=lambda e: False, timeout=config.GEMINI_TIMEOUT_SECONDS)
-    except ImportError:
-        pass
     now = time.monotonic()
     last_error, last_name = None, None
     for name in gemini_models():
@@ -903,11 +976,10 @@ def _generate_with_gemini(context: str, user_query: str, history: Optional[list[
         t0 = time.perf_counter()
         last_name = name
         try:
-            model = genai.GenerativeModel(name, system_instruction=SYSTEM_PROMPT)
-            resp = model.generate_content(contents, generation_config={
-                "temperature": 0.2, "max_output_tokens": config.GEMINI_MAX_OUTPUT_TOKENS},
-                request_options=opts)
-            text = (resp.text or "").strip()
+            # No SDK retries (gemini_client): a 429 must move on to the next model at once.
+            text = gemini_client.generate(name, contents, system=SYSTEM_PROMPT, temperature=0.2,
+                                          max_output_tokens=config.GEMINI_MAX_OUTPUT_TOKENS,
+                                          timeout=config.GEMINI_TIMEOUT_SECONDS)
             if text:
                 _last_model_used = name
                 ai_health.record_generation(name, True, latency_ms=round((time.perf_counter() - t0) * 1000, 1))

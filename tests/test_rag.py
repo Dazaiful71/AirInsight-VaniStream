@@ -126,36 +126,28 @@ def test_timeline_groups_by_date(corpus):
 def test_part_of_day_word_is_a_filter_only_when_used_as_time():
     t = dt.date(2026, 11, 2)
     assert rag_engine.parse_query("What was said this evening?", t).hour_from == 1700
-    assert rag_engine.parse_query("evening news from yesterday", t).hour_from == 1700
+    assert rag_engine.parse_query("in the evening yesterday", t).hour_from == 1700
+    # "Evening News" is the programme (aired 18:05 and 21:00), not the 17:00-20:59 window
+    f = rag_engine.parse_query("evening news from yesterday", t)
+    assert f.broadcast_type == "evening" and f.hour_from is None
     f = rag_engine.parse_query("Why did evening power demand hit a record?", t)
     assert f.hour_from is None and "power" in f.topic
 
 
 def test_gemini_falls_back_to_next_model_on_quota_error(corpus, monkeypatch):
     import sys
-    import types
-
     import config
     calls = []
 
-    class Resp:
-        text = "Rates unchanged [S1]."
+    import gemini_client
 
-    class Model:
-        def __init__(self, name, system_instruction=None):
-            self.name = name
+    def fake_generate(model, contents, system=None, temperature=0.2, max_output_tokens=None, timeout=40.0):
+        calls.append(model)
+        if model == "primary":
+            raise RuntimeError("429 You exceeded your current quota")
+        return "Rates unchanged [S1]."
 
-        def generate_content(self, contents, generation_config=None, request_options=None):
-            calls.append(self.name)
-            if self.name == "primary":
-                raise RuntimeError("429 You exceeded your current quota")
-            return Resp()
-
-    fake = types.SimpleNamespace(configure=lambda api_key: None, GenerativeModel=Model)
-    google = types.ModuleType("google")
-    google.generativeai = fake
-    monkeypatch.setitem(sys.modules, "google", google)
-    monkeypatch.setitem(sys.modules, "google.generativeai", fake)
+    monkeypatch.setattr(gemini_client, "generate", fake_generate)
     monkeypatch.setattr(config, "GEMINI_MODEL", "primary")
     monkeypatch.setattr(config, "GEMINI_FALLBACK_MODELS", ["lite"])
     monkeypatch.setattr(rag_engine, "_generation_mode", "LIVE")
@@ -170,3 +162,47 @@ def test_grouped_citations_are_split_and_validated():
     sources = [{"id": "S1"}, {"id": "S2"}]
     text, cited, removed = rag_engine.validate_citations("Both rose [S1, S2]. Also [S2; S9].", sources)
     assert text == "Both rose [S1][S2]. Also [S2]." and cited == ["S1", "S2"] and removed == ["S9"]
+
+
+def test_programme_name_is_a_filter_not_a_topic_or_time():
+    t = dt.date(2026, 11, 12)
+    f = rag_engine.parse_query("What did the Midday News report on 5 November 2026?", t)
+    assert f.broadcast_type == "midday" and f.topic == "" and f.date_from == "2026-11-05"
+    f = rag_engine.parse_query("What did the Evening News say about cricket on 6 Nov?", t)
+    assert f.broadcast_type == "evening" and f.hour_from is None and f.topic == "cricket"
+    f = rag_engine.parse_query("What happened at midday on 5 November?", t)
+    assert f.broadcast_type is None  # "midday" alone is not a programme name
+
+
+def test_broadcast_words_are_not_topic_words():
+    f = rag_engine.parse_query("What defence news was broadcast in the evening on 7 November 2026?", dt.date(2026, 11, 12))
+    assert f.topic == "" and f.hour_from == 1700
+
+
+def test_two_named_dates_search_only_those_days():
+    f = rag_engine.parse_query("Compare the international news on 4 November and 9 November 2026", dt.date(2026, 11, 12))
+    assert f.dates == ["2026-11-04", "2026-11-09"] and (f.date_from, f.date_to) == ("2026-11-04", "2026-11-09")
+    f = rag_engine.parse_query("news between 2026-11-03 and 2026-11-05", dt.date(2026, 11, 12))
+    assert f.dates == [] and (f.date_from, f.date_to) == ("2026-11-03", "2026-11-05")
+    hits = [{"date": "2026-11-04", "n": 1}, {"date": "2026-11-04", "n": 2}, {"date": "2026-11-09", "n": 3}]
+    assert [h["n"] for h in rag_engine._interleave_by_date(hits, f.dates or ["2026-11-04", "2026-11-09"])] == [1, 3, 2]
+
+
+def test_gemini_client_builds_sdk_request(monkeypatch):
+    import config
+    import gemini_client
+    from google.genai import types
+    seen = {}
+
+    class Models:
+        def generate_content(self, model, contents, config):
+            seen.update(model=model, contents=contents, config=config)
+            return types.SimpleNamespace(text=" ok [S1] ") if hasattr(types, "SimpleNamespace") else type("R", (), {"text": " ok [S1] "})()
+
+    monkeypatch.setattr(gemini_client, "_client", lambda timeout: type("C", (), {"models": Models()})())
+    out = gemini_client.generate("m", [{"role": "user", "text": "hi"}, {"role": "model", "text": "hello"},
+                                       {"role": "user", "text": "q"}], system="rules", temperature=0.2,
+                                 max_output_tokens=100)
+    assert out == "ok [S1]" and seen["model"] == "m"
+    assert [c.role for c in seen["contents"]] == ["user", "model", "user"]
+    assert seen["config"].system_instruction == "rules" and seen["config"].max_output_tokens == 100

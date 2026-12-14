@@ -134,7 +134,7 @@ GEMINI_MAX_OUTPUT_TOKENS = _env_int("GEMINI_MAX_OUTPUT_TOKENS", 8192)
 GEMINI_FALLBACK_MODELS = [m.strip() for m in _env(
     "GEMINI_FALLBACK_MODELS", "gemini-flash-lite-latest,gemini-3.5-flash-lite").split(",") if m.strip()]
 GEMINI_COOLDOWN_SECONDS = _env_float("GEMINI_COOLDOWN_SECONDS", 300.0)
-GEMINI_TIMEOUT_SECONDS = _env_float("GEMINI_TIMEOUT_SECONDS", 90.0)
+GEMINI_TIMEOUT_SECONDS = _env_float("GEMINI_TIMEOUT_SECONDS", 40.0)  # a stuck model is abandoned for the next one
 
 # --- NewsOnAIR ingestion (newsonair_ingest.py) ------------------------------
 NEWSONAIR_BASE = _env("NEWSONAIR_BASE", "https://newsonair.gov.in")

@@ -18,7 +18,7 @@ States
   timeout          request exceeded the timeout
   invalid_response the provider answered without usable text
   generation_failing  the connection check passes but recent chat generations failed
-  sdk_missing      google-generativeai is not installed
+  sdk_missing      google-genai is not installed
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ import config
 
 logger = logging.getLogger("ai_health")
 
-PROVIDER = "Google Gemini API (generativelanguage.googleapis.com) via google-generativeai"
+PROVIDER = "Google Gemini API (generativelanguage.googleapis.com) via google-genai"
 MIN_INTERVAL_S = 30.0          # a manual check is refused if one ran this recently
 _lock = threading.Lock()
 _last_run = 0.0
@@ -117,24 +117,15 @@ def record_generation(model: Optional[str], ok: bool, error: Optional[BaseExcept
 
 def probe_model(model: str, timeout: float = 20.0) -> dict:
     """One minimal real generation request. Returns {model, state, ok, latency_ms, detail}."""
-    try:
-        import google.generativeai as genai
-    except ImportError:
+    import gemini_client
+    if not gemini_client.sdk_available():
         return {"model": model, "state": "sdk_missing", "ok": False, "latency_ms": None,
-                "detail": "pip install google-generativeai"}
-    from google.api_core import retry as gretry
-    genai.configure(api_key=config.GEMINI_API_KEY)
+                "detail": "pip install google-genai"}
     t0 = time.perf_counter()
     try:
-        resp = genai.GenerativeModel(model).generate_content(
-            "Reply with the single word OK.", generation_config={"max_output_tokens": 5, "temperature": 0},
-            request_options={"timeout": timeout, "retry": gretry.Retry(predicate=lambda e: False, timeout=timeout)})
+        text = gemini_client.generate(model, "Reply with the single word OK.", temperature=0,
+                                      max_output_tokens=5, timeout=timeout)
         ms = round((time.perf_counter() - t0) * 1000, 1)
-        try:
-            text = (resp.text or "").strip()
-        except Exception as exc:  # blocked / no candidates -> no .text
-            return {"model": model, "state": "invalid_response", "ok": False, "latency_ms": ms,
-                    "detail": _scrub(f"{type(exc).__name__}: {exc}")}
         if not text:
             return {"model": model, "state": "invalid_response", "ok": False, "latency_ms": ms,
                     "detail": "empty text in response"}
