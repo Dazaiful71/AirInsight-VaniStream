@@ -1,6 +1,6 @@
 """
 verify_paper.py - checks that the numbers quoted in paper.md match research_paper/data/paper_stats.json,
-that every figure/table/equation referenced exists, and that the References section is empty.
+that every figure/table/equation referenced exists, and that every citation [n] has a reference.
 
     python research_paper/scripts/verify_paper.py
 """
@@ -79,10 +79,21 @@ for n in set(int(x) for x in re.findall(r"Equations? (\d+)", md)):
 if sorted(figs) != list(range(1, len(figs) + 1)) or sorted(tabs) != list(range(1, len(tabs) + 1)) or \
         sorted(eqs) != list(range(1, len(eqs) + 1)):
     fails.append(f"numbering gaps: figures {sorted(figs)}, tables {sorted(tabs)}, equations {sorted(eqs)}")
-# references empty
+# references: no placeholders left, and every [n] cited in the text has an entry
+if "CITATION PLACEHOLDER" in md:
+    fails.append("citation placeholders left in the text")
 tail = md.split("# References {.unnumbered}", 1)
-if len(tail) != 2 or tail[1].strip():
-    fails.append("References section missing or not empty")
+if len(tail) != 2 or not tail[1].strip():
+    fails.append("References section missing or empty")
+else:
+    listed = {int(n) for n in re.findall(r"(?m)^\[(\d+)\] ", tail[1])}
+    cited = {int(n) for n in re.findall(r"\[(\d+)\]", tail[0])}
+    if not listed or listed != set(range(1, max(listed) + 1)):
+        fails.append(f"references not numbered 1..n: {sorted(listed)}")
+    if cited - listed:
+        fails.append(f"cited but not listed: {sorted(cited - listed)}")
+    if listed - cited:
+        fails.append(f"listed but never cited: {sorted(listed - cited)}")
 for name in ("Varad More", "Manav Jadhav", "Soham Jadhav", "Anant Nimkar"):
     need("author", name)
 

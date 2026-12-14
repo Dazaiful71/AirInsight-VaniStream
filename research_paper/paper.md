@@ -32,7 +32,7 @@ Radio remains a primary news medium in India, and All India Radio publishes its 
 
 Three properties of broadcast news make automated question answering harder than question answering over a static document collection. First, the content is spoken, so it must be transcribed, and every transcription error propagates into retrieval. Second, it is repetitive: the same headline is read in several consecutive bulletins, so a naive index stores many near-identical passages from different hours and days. Third, it is time-sensitive: "what did the news say on 12 October" has a correct answer that differs from "what did the news say about the same topic a week later", yet semantic similarity cannot distinguish the two. A retriever that ignores time will often return a correct-sounding passage from the wrong date, and a generator will then present it as the answer.
 
-Retrieval-augmented generation [CITATION PLACEHOLDER: original RAG formulation] addresses hallucination by conditioning a language model on retrieved passages, and dense passage retrieval [CITATION PLACEHOLDER: dense passage retrieval for open-domain QA] made semantic retrieval practical. These techniques are established; this paper does not claim new retrieval or generation algorithms. Our contribution is a complete, measured system that combines them for broadcast news and the specific evidence we collected on real data:
+Retrieval-augmented generation [1] addresses hallucination by conditioning a language model on retrieved passages, and dense passage retrieval [2] made semantic retrieval practical. These techniques are established; this paper does not claim new retrieval or generation algorithms. Our contribution is a complete, measured system that combines them for broadcast news and the specific evidence we collected on real data:
 
 1. **An implemented pipeline** from the NewsOnAIR website to cited answers, including polite incremental collection, word-timestamped transcription, cross-bulletin novelty filtering, an 18-genre taxonomy and a two-tier retriever whose first tier is a structured SQL filter on date, time of day, genre and programme (Section 4 and Section 6).
 2. **A real-data dataset description** that keeps actual coverage separate from the configured reporting window (Section 5).
@@ -84,17 +84,17 @@ Transcription accuracy (word error rate) is a natural further criterion, but it 
 
 # Related Work
 
-**Speech recognition.** Large weakly supervised sequence-to-sequence models made robust, multilingual transcription widely available [CITATION PLACEHOLDER: Whisper model paper]. VaniStream uses faster-whisper [CITATION PLACEHOLDER: faster-whisper / CTranslate2 implementation], a re-implementation of Whisper for efficient CPU inference with quantisation, together with voice-activity detection [CITATION PLACEHOLDER: Silero VAD or the VAD used by faster-whisper]. Errors in automatic transcripts are known to degrade spoken-content retrieval [CITATION PLACEHOLDER: spoken document retrieval and ASR error propagation].
+**Speech recognition.** Large weakly supervised sequence-to-sequence models made robust, multilingual transcription widely available [3]. VaniStream uses faster-whisper [4], a re-implementation of Whisper for efficient CPU inference with quantisation, together with voice-activity detection [5]. Errors in automatic transcripts are known to degrade spoken-content retrieval [6].
 
-**Semantic and dense retrieval.** Classical lexical retrieval ranks documents with term-weighting functions such as BM25 [CITATION PLACEHOLDER: BM25 / probabilistic relevance framework]. Dense retrieval represents queries and passages as vectors and ranks by similarity [CITATION PLACEHOLDER: dense passage retrieval]. Sentence-embedding models trained with siamese networks [CITATION PLACEHOLDER: Sentence-BERT] and compact distilled encoders [CITATION PLACEHOLDER: MiniLM] made sentence-level dense retrieval cheap. Efficient similarity search libraries index such vectors at scale [CITATION PLACEHOLDER: FAISS library paper].
+**Semantic and dense retrieval.** Classical lexical retrieval ranks documents with term-weighting functions such as BM25 [7]. Dense retrieval represents queries and passages as vectors and ranks by similarity [2]. Sentence-embedding models trained with siamese networks [8] and compact distilled encoders [9] made sentence-level dense retrieval cheap. Efficient similarity search libraries index such vectors at scale [10].
 
-**Hybrid retrieval and rank fusion.** Lexical and dense retrieval fail in different ways: dense models blur rare names and numbers, while lexical models miss paraphrases. Reciprocal rank fusion combines ranked lists without score calibration [CITATION PLACEHOLDER: reciprocal rank fusion].
+**Hybrid retrieval and rank fusion.** Lexical and dense retrieval fail in different ways: dense models blur rare names and numbers, while lexical models miss paraphrases. Reciprocal rank fusion combines ranked lists without score calibration [11].
 
-**Retrieval-augmented generation.** RAG conditions a generator on retrieved documents [CITATION PLACEHOLDER: original RAG paper]; surveys of hallucination distinguish output that contradicts its sources from output that cannot be verified against them [CITATION PLACEHOLDER: survey of hallucination in natural language generation]. Systems that require attributable answers check that generated statements are supported by cited passages [CITATION PLACEHOLDER: attribution / citation evaluation in generative QA].
+**Retrieval-augmented generation.** RAG conditions a generator on retrieved documents [1]; surveys of hallucination distinguish output that contradicts its sources from output that cannot be verified against them [12]. Systems that require attributable answers check that generated statements are supported by cited passages [13].
 
-**Redundancy and novelty.** Maximal marginal relevance balances relevance against redundancy when selecting passages [CITATION PLACEHOLDER: maximal marginal relevance]. VaniStream uses only the novelty part of this idea, as an admission filter at ingestion time (Section 6.6).
+**Redundancy and novelty.** Maximal marginal relevance balances relevance against redundancy when selecting passages [14]. VaniStream uses only the novelty part of this idea, as an admission filter at ingestion time (Section 6.6).
 
-**Audio and news information systems.** Broadcast news has long been a test bed for spoken document retrieval and topic segmentation [CITATION PLACEHOLDER: broadcast news retrieval benchmarks]. Zero-shot text classification by natural language inference [CITATION PLACEHOLDER: zero-shot classification via NLI] allows labelling news without task-specific training data.
+**Audio and news information systems.** Broadcast news has long been a test bed for spoken document retrieval and topic segmentation [15]. Zero-shot text classification by natural language inference [16] allows labelling news without task-specific training data.
 
 The present work does not propose a new model. It differs from the work above in combining structured temporal and categorical filtering with hybrid retrieval and citation checking for a continuously published, repetitive broadcast source, and in reporting measurements on that source.
 
@@ -592,3 +592,35 @@ On a month of real data — 2,075 articles and 73 bulletins totalling 16.78 hour
 Future work follows from these limitations: measuring word error rate on a manually transcribed sample and testing a larger speech model on the GPU; extending collection to Hindi and regional-language bulletins with a multilingual encoder; collecting the eleven sparsely covered months with the existing date-range jobs; tuning the relevance gate and rejecting uncited answers on a larger, independently written question set with human judgements; and evaluating retrieval on paraphrased rather than generated questions.
 
 # References {.unnumbered}
+
+[1] P. Lewis, E. Perez, A. Piktus, F. Petroni, V. Karpukhin, N. Goyal, H. Küttler, M. Lewis, W. Yih, T. Rocktäschel, S. Riedel and D. Kiela, "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks," in *Advances in Neural Information Processing Systems 33 (NeurIPS)*, 2020.
+
+[2] V. Karpukhin, B. Oğuz, S. Min, P. Lewis, L. Wu, S. Edunov, D. Chen and W. Yih, "Dense Passage Retrieval for Open-Domain Question Answering," in *Proc. EMNLP*, 2020.
+
+[3] A. Radford, J. W. Kim, T. Xu, G. Brockman, C. McLeavey and I. Sutskever, "Robust Speech Recognition via Large-Scale Weak Supervision," in *Proc. 40th International Conference on Machine Learning (ICML)*, 2023.
+
+[4] SYSTRAN, "faster-whisper: Faster Whisper transcription with CTranslate2," software, https://github.com/SYSTRAN/faster-whisper; OpenNMT, "CTranslate2: fast inference engine for Transformer models," software, https://github.com/OpenNMT/CTranslate2.
+
+[5] Silero Team, "Silero VAD: pre-trained enterprise-grade Voice Activity Detector," software, https://github.com/snakers4/silero-vad.
+
+[6] C. Chelba, T. J. Hazen and M. Saraçlar, "Retrieval and Browsing of Spoken Content," *IEEE Signal Processing Magazine*, vol. 25, no. 3, pp. 39–49, 2008.
+
+[7] S. Robertson and H. Zaragoza, "The Probabilistic Relevance Framework: BM25 and Beyond," *Foundations and Trends in Information Retrieval*, vol. 3, no. 4, pp. 333–389, 2009.
+
+[8] N. Reimers and I. Gurevych, "Sentence-BERT: Sentence Embeddings using Siamese BERT-Networks," in *Proc. EMNLP-IJCNLP*, 2019.
+
+[9] W. Wang, F. Wei, L. Dong, H. Bao, N. Yang and M. Zhou, "MiniLM: Deep Self-Attention Distillation for Task-Agnostic Compression of Pre-Trained Transformers," in *Advances in Neural Information Processing Systems 33 (NeurIPS)*, 2020.
+
+[10] J. Johnson, M. Douze and H. Jégou, "Billion-scale similarity search with GPUs," *IEEE Transactions on Big Data*, vol. 7, no. 3, pp. 535–547, 2021.
+
+[11] G. V. Cormack, C. L. A. Clarke and S. Büttcher, "Reciprocal Rank Fusion Outperforms Condorcet and Individual Rank Learning Methods," in *Proc. 32nd ACM SIGIR Conference*, 2009.
+
+[12] Z. Ji, N. Lee, R. Frieske, T. Yu, D. Su, Y. Xu, E. Ishii, Y. Bang, A. Madotto and P. Fung, "Survey of Hallucination in Natural Language Generation," *ACM Computing Surveys*, vol. 55, no. 12, 2023.
+
+[13] T. Gao, H. Yen, J. Yu and D. Chen, "Enabling Large Language Models to Generate Text with Citations," in *Proc. EMNLP*, 2023.
+
+[14] J. Carbonell and J. Goldstein, "The Use of MMR, Diversity-Based Reranking for Reordering Documents and Producing Summaries," in *Proc. 21st ACM SIGIR Conference*, 1998.
+
+[15] J. S. Garofolo, C. G. P. Auzanne and E. M. Voorhees, "The TREC Spoken Document Retrieval Track: A Success Story," in *Proc. RIAO 2000*, 2000.
+
+[16] W. Yin, J. Hay and D. Roth, "Benchmarking Zero-shot Text Classification: Datasets, Evaluation and Entailment Approach," in *Proc. EMNLP-IJCNLP*, 2019.
